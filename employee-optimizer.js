@@ -9,9 +9,9 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 import {
-  RULES, TRAIT_DEFS, TOOL_FAMILY_GOODS, num, clamp, idString, hasLeft, traitList, hasTrait,
+  RULES, TRAIT_DEFS, num, clamp, idString, hasLeft, traitList, hasTrait,
   rawStatValue, statValue, empHappiness, empQuitChance, quitChanceAt,
-  empToolInfo, toolFitsGood, toolBonusFor, isAway, empWagePerHour,
+  empToolInfo, toolSlotPercent, isAway, empWagePerHour,
   specializationPercent, managerPercent, ownerManagementLevel,
   detectWageBasis, wageOnDay, marginalWagePerPoint,
   contextEffects, coworkerEffects, neutralize, pphAt, happinessAt,
@@ -698,7 +698,7 @@ export function buildMoveSequence(model, assignment) {
     for (const e of model.emps.values()) if (idString(e.raw._id) === idString(id)) return e.raw.name || String(id);
     return String(id);
   };
-  // Warning codes follow the spec contract (specLoss, toolReturned, pairSplit, nemesisJoin,
+  // Warning codes follow the spec contract (specLoss, pairSplit, nemesisJoin,
   // veteranReset, loneEngine, disabledTarget, creatureOfHabit); params are ready-made arrays
   // for the matching L.warn* functions.
   const stepWarnings = (empId, fromId, toId) => {
@@ -711,10 +711,6 @@ export function buildMoveSequence(model, assignment) {
         code: "specLoss",
         params: [emp.raw.name, from.itemCode, specializationPercent(emp.raw, from.itemCode), to.itemCode],
       });
-      const tool = empToolInfo(emp.raw);
-      if (tool && !toolFitsGood(tool, to.itemCode)) {
-        warnings.push({ code: "toolReturned", params: [tool.code, tool.rolled ?? 0, to.itemCode] });
-      }
     }
     if (hasTrait(emp.raw, "veteran")) warnings.push({ code: "veteranReset", params: [] });
     for (const tr of traitList(emp.raw)) {
@@ -819,19 +815,8 @@ export function buildMoveSequence(model, assignment) {
       if (cycle && cycle.length) break;
     }
     if (cycle && cycle.length >= 2) {
-      // Anchor so that most intermediate parkers tolerate the anchor firm's good (tool fit).
-      let bestRot = 0, bestScore = -1;
-      for (let r = 0; r < cycle.length; r++) {
-        const anchorFirm = state[cycle[r].empId];
-        let score = 0;
-        for (let k = 1; k < cycle.length; k++) {
-          const e = model.emps.get(cycle[(r + k) % cycle.length].empId);
-          const tool = empToolInfo(e.raw);
-          if (!tool || toolFitsGood(tool, model.firms.get(anchorFirm).itemCode)) score++;
-        }
-        if (score > bestScore) { bestScore = score; bestRot = r; }
-      }
-      const rot = cycle.slice(bestRot).concat(cycle.slice(0, bestRot));
+      // Tools fit every good since the tool update, so any rotation of the ring works.
+      const rot = cycle;
       const cid = ++cycleCounter;
       // k−1 swaps: e1@c1 ↔ e2@c2, then e2@c1 ↔ e3@c3, …
       for (let k = 1; k < rot.length; k++) {
@@ -1153,9 +1138,8 @@ export function adviseAll(model, assignment, optsIn = {}) {
     const grossMarginal = (dayWith - dayWithout) / w0;
     const marginalDay = grossMarginal - 24 * emp.wageH;
 
-    // The advisor judges the plan target state: the moved flag makes an auto-returned tool
-    // correctly lose its bonus (and enables improviser). No steady here — netNow and the loss
-    // badge mirror TODAY's numbers, as shown in the game.
+    // The advisor judges the plan target state (the tool travels with the employee). No steady
+    // here — netNow and the loss badge mirror TODAY's numbers, as shown in the game.
     const tOwn = { nowMs, d: 0, moved: firm.id !== emp.firmId };
     const ownPPH = pphAt(emp.raw, emp.neutral, firm.place, others.map(id => model.emps.get(id).raw), tOwn);
     const netNow = 24 * (firm.g * ownPPH - emp.wageH);
@@ -1239,14 +1223,7 @@ export function adviseAll(model, assignment, optsIn = {}) {
     if (firm.place.disabled) badges.push("paused");
     if (netNow < 0) badges.push("loss");
     if (trainableToday) badges.push("trainToday");
-    const tool = empToolInfo(emp.raw);
-    // A persistently mismatched tool cannot exist in-game (moves auto-return it); the badge
-    // against the CURRENT firm stays only as a defensive catch. A plan move into a firm the
-    // tool does not fit means the game will return it to the inventory → "toolReturns".
-    const curFirm = model.firms.get(emp.firmId);
-    if (tool?.broken) badges.push("toolBroken");
-    else if (tool && curFirm && !toolFitsGood(tool, curFirm.itemCode)) badges.push("toolMismatch");
-    else if (tool && firm.id !== emp.firmId && !toolFitsGood(tool, firm.itemCode)) badges.push("toolReturns");
+    if (empToolInfo(emp.raw)?.broken) badges.push("toolBroken");
     if (emp.uncertain) badges.push("uncertain");
 
     // First retirement event: stay chance and per-event cost.
@@ -1327,11 +1304,164 @@ export function managerROI({ ppp, g, roster = [], rate, sumP = 0 }) {
   return { perPointGainH, perPointNetH, careH, byPoints, breakEvenRate: perPointGainH, breakEvenSumP, recommendation };
 }
 
+// ── Tool distribution ──────────────────────────────────────────────────────
+// Since the tool update every tool works in every company and tools can be handed from one
+// employee to another, so the only question left is WHO holds WHICH tool. A tool adds its
+// percent to the holder's bonus sum and output is P/4 × (1 + Σ%/100), so on its holder a
+// tool with `pct` is worth
+//   lever × pct  gold per day,   lever = 24 × g × P / 400
+// (P = production stat after the context flats, g = net gold per PP of the holder's good).
+// handy adds +40 % for holding ANY unbroken tool, improviser loses its +25 % with one.
+// Wear runs per worked hour for every holder alike (model assumption: the server does not
+// expose the rate), so the best split right now is also the best over the tools' lives:
+// maximize Σ lever_e × slotPercent(e, tool) — a rectangular assignment, solved exactly with
+// the Hungarian algorithm (dummy rows = stays in storage, dummy columns = no tool).
+// API tokens cannot read the inventory, so storage tools come from the user's list.
+export const TOOLBOX_EXPECTED_PCT = 10.65; // mean roll of a toolbox (see TOOL_DROP below)
+
+// opts: { keepBonusDay = 0.2 (minimum gain per changed holder, G/day), storageTools: [pct],
+//         extraToolPct = TOOLBOX_EXPECTED_PCT }
+export function planTools(model, assignment = model.current, opts = {}) {
+  const nowMs = model.ctx.nowMs;
+  const TIE = 1e-6; // prefers the status quo on exact ties only
+  const keep = Math.max(TIE, num(opts.keepBonusDay, 0.2));
+  const asg = { ...model.current, ...(assignment || {}) };
+
+  // Target rosters (the tool travels with a moved employee).
+  const roster = new Map([...model.firms.keys()].map(f => [f, []]));
+  for (const e of model.emps.values()) {
+    const fid = String(asg[e.id] ?? e.firmId);
+    (roster.get(fid) || roster.get(e.firmId)).push(e);
+  }
+
+  const people = [];
+  for (const [fid, list] of roster) {
+    const firm = model.firms.get(fid);
+    for (const e of list) {
+      const coworkers = list.filter(o => o !== e).map(o => o.raw);
+      const eff = contextEffects(e.raw, firm.place, coworkers, { nowMs, d: 0, moved: fid !== e.firmId });
+      const P = Math.max(RULES.minStat, e.neutral.P0 + eff.flat);
+      const lever = firm.place.disabled ? 0 : (24 * Math.max(0, firm.g) * P) / (RULES.outputDivisor * 100);
+      people.push({
+        e, firm, P, lever,
+        tool: empToolInfo(e.raw),
+        toolId: idString(e.raw?.toolItem?._id ?? e.raw?.tool),
+        handy: hasTrait(e.raw, "handy"),
+        improviser: hasTrait(e.raw, "improviser"),
+        away: isAway(e.raw, nowMs),
+      });
+    }
+  }
+
+  // Tool pool: equipped tools plus the user's storage list. Broken tools give nothing (handy
+  // needs an unbroken one, improviser still loses with it), so they only get a "take off" hint.
+  const pool = [];
+  for (const p of people) {
+    if (!p.tool || p.tool.broken) continue;
+    pool.push({
+      key: "e:" + (p.toolId || p.e.id), toolId: p.toolId, code: p.tool.code,
+      pct: num(p.tool.rolled ?? p.tool.bonus, 0),
+      durability: p.tool.durability, maxDurability: p.tool.maxDurability,
+      holder: p.e.id, storage: false,
+    });
+  }
+  (Array.isArray(opts.storageTools) ? opts.storageTools : []).forEach((v, i) => {
+    const pct = num(v && typeof v === "object" ? v.pct : v, NaN);
+    if (!Number.isFinite(pct) || pct <= 0) return;
+    pool.push({ key: "s:" + i, toolId: null, code: null, pct, durability: null, maxDurability: null, holder: null, storage: true });
+  });
+
+  const solve = (tools, keep) => {
+    const n = people.length, m = tools.length, N = n + m;
+    if (!N) return [];
+    const cost = Array.from({ length: N }, () => new Array(N).fill(0));
+    for (let i = 0; i < n; i++) {
+      const p = people[i];
+      const holdsUsable = !!p.tool && !p.tool.broken;
+      for (let j = 0; j < m; j++) {
+        const t = tools[j];
+        cost[i][j] = -(p.lever * toolSlotPercent(p.e.raw, t.pct) + (t.holder === p.e.id ? keep : 0));
+      }
+      const none = -(p.lever * toolSlotPercent(p.e.raw, null) + (holdsUsable ? 0 : keep));
+      for (let j = m; j < N; j++) cost[i][j] = none;
+    }
+    for (let i = n; i < N; i++) for (let j = 0; j < m; j++) cost[i][j] = tools[j].storage ? -keep : 0;
+    const res = hungarian(cost);
+    return people.map((_, i) => (res[i] >= 0 && res[i] < m ? tools[res[i]] : null));
+  };
+
+  const best = solve(pool, keep);
+  const optimum = keep > TIE ? solve(pool, TIE) : best;
+  const noneValue = p => p.lever * toolSlotPercent(p.e.raw, null);
+  const curValue = p => {
+    if (!p.tool) return noneValue(p);
+    const applied = p.tool.broken ? 0 : num(p.tool.bonus ?? p.tool.rolled, 0);
+    return p.lever * toolSlotPercent(p.e.raw, applied, p.tool.broken);
+  };
+  const nextValue = (p, t) => (t ? p.lever * toolSlotPercent(p.e.raw, t.pct) : noneValue(p));
+
+  const rows = people.map((p, i) => {
+    const t = best[i];
+    const curKey = p.tool && !p.tool.broken ? "e:" + (p.toolId || p.e.id) : null;
+    const nowDay = curValue(p) - noneValue(p);
+    const bestDay = nextValue(p, t) - noneValue(p);
+    return {
+      empId: p.e.id, firmId: p.firm.id, name: p.e.raw?.name || p.e.id,
+      lever: p.lever, P: p.P, g: p.firm.g,
+      handy: p.handy, improviser: p.improviser, away: p.away, disabled: !!p.firm.place.disabled,
+      cur: p.tool ? {
+        key: curKey, code: p.tool.code, pct: num(p.tool.rolled ?? p.tool.bonus, 0), broken: p.tool.broken,
+        durability: p.tool.durability, maxDurability: p.tool.maxDurability,
+      } : null,
+      next: t ? { key: t.key, code: t.code, pct: t.pct, storage: t.storage, fromEmpId: t.holder } : null,
+      changed: (t?.key ?? null) !== curKey,
+      nowDay, bestDay, gainDay: bestDay - nowDay,
+    };
+  }).sort((a, b) => b.lever - a.lever || a.name.localeCompare(b.name));
+  rows.forEach((r, i) => { r.rank = i + 1; });
+
+  // Tool moves (one line per tool whose holder changes) and what is left over.
+  const holderOf = new Map(best.map((t, i) => [t?.key, people[i].e.id]).filter(([k]) => k));
+  const moves = pool
+    .filter(t => (holderOf.get(t.key) ?? null) !== (t.holder ?? null))
+    .map(t => ({ key: t.key, code: t.code, pct: t.pct, storage: t.storage, fromEmpId: t.holder, toEmpId: holderOf.get(t.key) ?? null }))
+    .sort((a, b) => b.pct - a.pct);
+  const broken = people.filter(p => p.tool?.broken).map(p => ({ empId: p.e.id, code: p.tool.code, improviser: p.improviser }));
+  const leftover = pool.filter(t => !holderOf.has(t.key)).sort((a, b) => b.pct - a.pct);
+
+  const nowDay = rows.reduce((s, r) => s + r.nowDay, 0);
+  const bestDay = rows.reduce((s, r) => s + r.bestDay, 0);
+  const optimumDay = people.reduce((s, p, i) => s + nextValue(p, optimum[i]) - noneValue(p), 0);
+  const optimumMoves = pool.filter(t => {
+    const i = optimum.indexOf(t);
+    return (i >= 0 ? people[i].e.id : null) !== (t.holder ?? null);
+  }).length;
+
+  // Marginal value of ONE more tool with the mean toolbox roll on this roster (exact re-solve).
+  let marginalDay = 0;
+  if (people.length) {
+    const extra = { key: "x", pct: num(opts.extraToolPct, TOOLBOX_EXPECTED_PCT), holder: null, storage: true };
+    const withExtra = solve([...pool, extra], TIE);
+    marginalDay = people.reduce((s, p, i) => s + nextValue(p, withExtra[i]), 0)
+      - people.reduce((s, p, i) => s + nextValue(p, optimum[i]), 0);
+  }
+
+  return {
+    rows, moves, broken, leftover,
+    nowDay, bestDay, gainDay: bestDay - nowDay,
+    optimumDay, optimumGainDay: optimumDay - nowDay, optimumMoves,
+    efficiency: optimumDay > 0 ? nowDay / optimumDay : null,
+    tools: pool.length, slots: people.filter(p => p.lever > 0).length,
+    marginalDay: Math.max(0, marginalDay),
+  };
+}
+
 // ── Toolbox value estimate ─────────────────────────────────────────────────
 // A toolbox cannot be traded, so its gold value is derived: the SCRAP floor (destroy the rolled
 // tool → scraps × market price; same for everyone) and the UTILITY value (expected production
 // bonus over the tool's ~500 worked hours on THIS roster; different per account). With a
 // surplus the marginal box is only worth its scraps; with a deficit it fills an empty slot.
+// Since the tool update every employee of a running company can use a tool.
 const TOOL_DROP = [
   { r: "common", p: 0.35, bonus: 4.5 },     // bonus = mean of the rarity's roll range
   { r: "uncommon", p: 0.37, bonus: 9.5 },
@@ -1353,8 +1483,7 @@ export function toolboxValueEstimate(model, summary, scrapPrice = 0) {
   let vSum = 0, users = 0;
   for (const e of model.emps.values()) {
     const firm = model.firms.get(e.firmId);
-    if (!firm) continue;
-    if (!Object.values(TOOL_FAMILY_GOODS).some(goods => goods.includes(firm.itemCode))) continue;
+    if (!firm || firm.place.disabled) continue;
     users++;
     const baseP = Math.max(RULES.minStat, num(rawStatValue(e.raw, "production"), RULES.minStat));
     vSum += (baseP / RULES.outputDivisor) * firm.g;
@@ -1376,8 +1505,7 @@ export function toolboxBalance(summary, model) {
   let toolUsers = 0;
   for (const e of model.emps.values()) {
     const firm = model.firms.get(e.firmId);
-    const family = firm && Object.entries(TOOL_FAMILY_GOODS).some(([, goods]) => goods.includes(firm.itemCode));
-    if (family) toolUsers++;
+    if (firm && !firm.place.disabled) toolUsers++;
   }
   const needPerDay = toolUsers / (500 / 24);
   const state = foundPerDay > needPerDay * 1.2 ? "surplus" : foundPerDay < needPerDay * 0.8 ? "deficit" : "balanced";

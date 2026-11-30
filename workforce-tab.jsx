@@ -36,11 +36,12 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import { C, F, setThemeVars, glass, fmt, GlassCard, Sec, Bdg, Tip, Btn, getTH, getTD, apiCall } from "./shared.jsx";
 import {
   traitList, hasTrait, formatCodeName, RULES, empQuitChance, empHappiness, isAway, hasLeft, statValue,
-  empToolInfo, toolFitsGood, empWagePerHour,
+  empToolInfo, empWagePerHour,
 } from "./employee-model.js";
 import {
   OPT_DEFAULTS, buildWorkforceModel, optimizeDistribution, buildMoveSequence, evaluatePlan, adviseAll,
   trainingEV, candidateValue, minCandidate, managerROI, toolboxBalance, toolboxValueEstimate,
+  planTools, TOOLBOX_EXPECTED_PCT,
 } from "./employee-optimizer.js";
 
 // ── Constants ──
@@ -48,6 +49,7 @@ const LS_SETTINGS = "warera_workforce_settings";
 const LS_VIEW = "warera_workforce_view";
 const LS_FILTER = "warera_workforce_check_filter";
 const LS_DONE = "warera_workforce_done";
+const LS_TOOL_BASIS = "warera_workforce_tool_basis";
 const VIEWS = ["today", "plan", "check", "tools"];
 const FILTERS = ["all", "action", "train", "replace", "fire", "retireSoon", "trainToday"];
 const MOBILE_PX = 700;
@@ -102,6 +104,8 @@ function settingsDefaults() {
     pins: [],
     locks: [],
     onlyPaybackBeforeRetire: true,
+    toolMinGainDay: 0.2,  // tool planner: minimum gain per changed holder (G/day)
+    storageTools: "",     // tool planner: unequipped tools typed in as percents ("30, 19, 12")
   };
 }
 function loadSettings() {
@@ -117,7 +121,14 @@ function loadSettings() {
     pins: Array.isArray(s.pins) ? s.pins.map(String) : [],
     locks: Array.isArray(s.locks) ? s.locks.map(String) : [],
     onlyPaybackBeforeRetire: typeof s.onlyPaybackBeforeRetire === "boolean" ? s.onlyPaybackBeforeRetire : d.onlyPaybackBeforeRetire,
+    toolMinGainDay: isNum(s.toolMinGainDay) && s.toolMinGainDay >= 0 ? s.toolMinGainDay : d.toolMinGainDay,
+    storageTools: typeof s.storageTools === "string" ? s.storageTools.slice(0, 300) : d.storageTools,
   };
+}
+
+// "30, 19 12;45" → [30, 19, 12, 45]; tool rolls are whole percents, so comma is a separator.
+function parseStorageTools(text) {
+  return String(text || "").split(/[\s,;]+/).map(Number).filter(v => Number.isFinite(v) && v > 0 && v <= 100);
 }
 
 // djb2 hash of a string → short base36 id (key of the "done" checkboxes).
@@ -402,6 +413,10 @@ export default function WorkforceTab({
   const [showBeforeAfter, setShowBeforeAfter] = useState(false);
   const [reloadError, setReloadError] = useState(null);
   const [doneState, setDoneState] = useState(() => loadLS(LS_DONE, { hash: null, done: [] }));
+  // Tool planner basis: today's firms or the distribution plan's target firms.
+  const [toolBasis, setToolBasisState] = useState(() => loadLSString(LS_TOOL_BASIS, ["now", "plan"], "now"));
+  const setToolBasis = b => { setToolBasisState(b); saveLS(LS_TOOL_BASIS, b); };
+  const [showToolRank, setShowToolRank] = useState(false);
 
   // On-demand data
   const managerCache = useRef(null); // { ts, data }
@@ -512,7 +527,15 @@ export default function WorkforceTab({
     return m;
   }, [advice]);
   const toolBal = useMemo(() => (model ? safe(() => toolboxBalance(summary, model)).value : null), [model, summary]);
-  const calcError = modelRes.error || distRes.error || stepsRes.error || evalRes.error || adviceRes.error;
+  // Tool distribution on today's firms or on the plan's target firms (the plan must have moves).
+  const planHasMoves = !!dist && steps.length > 0;
+  const toolBasisEff = toolBasis === "plan" && planHasMoves ? "plan" : "now";
+  const toolPlanRes = useMemo(() => (model ? safe(() => planTools(model, toolBasisEff === "plan" ? assignment : currentAssign, {
+    keepBonusDay: settings.toolMinGainDay,
+    storageTools: parseStorageTools(settings.storageTools),
+  })) : { value: null, error: null }), [model, toolBasisEff, assignment, currentAssign, settings.toolMinGainDay, settings.storageTools]);
+  const toolPlan = toolPlanRes.value;
+  const calcError = modelRes.error || distRes.error || stepsRes.error || evalRes.error || adviceRes.error || toolPlanRes.error;
 
   // ── Lookup helpers for rendering ──
   const empName = id => {
@@ -551,8 +574,6 @@ export default function WorkforceTab({
       case "climber": return { text: L.bClimber, color: ORANGE };
       case "paused": return { text: L.bPaused, color: C.textDim };
       case "toolBroken": return { text: L.bToolBroken, color: ORANGE };
-      case "toolMismatch": return { text: L.bToolMismatch, color: ORANGE };
-      case "toolReturns": return { text: L.bToolReturns, color: C.textDim };
       case "loss": return { text: L.bLoss, color: C.red };
       case "trainToday": return { text: L.bTrainToday, color: C.blue };
       case "uncertain": return { text: L.bUncertain, color: C.purple };
@@ -576,7 +597,6 @@ export default function WorkforceTab({
       case "specLoss": return a ? L.warnSpec(...a) : L.warnSpec(nameOf(p.empId ?? p.name), p.good, fmt(n0(p.pct), 0), p.good2);
       case "pairSplit": return a ? L.warnPair(...a) : L.warnPair(nameOf(p.a ?? p.empId), nameOf(p.b ?? p.withEmpId ?? p.partnerId));
       case "nemesisJoin": return a ? L.warnNemesis(...a) : L.warnNemesis(nameOf(p.a ?? p.empId), nameOf(p.b ?? p.withEmpId ?? p.nemesisId));
-      case "toolReturned": return a ? L.warnTool(...a) : L.warnTool(p.tool, fmt(n0(p.pct), 0), p.good);
       case "veteranReset": return L.warnVeteran;
       case "loneEngine": return L.warnEngine;
       case "disabledTarget": return L.warnDisabled;
@@ -611,11 +631,8 @@ export default function WorkforceTab({
   const trainableIds = activeIds.filter(isTrainable);
   const toolIssueIds = activeIds.filter(id => {
     const a = adviceById.get(String(id));
-    if (a && (hasBadge(a, "toolBroken") || hasBadge(a, "toolMismatch"))) return true;
-    const emp = rawEmp(id);
-    const tool = safe(() => empToolInfo(emp)).value;
-    const firm = firmOf(index.empById.get(id)?.firmId);
-    return !!tool && (tool.broken || (firm?.itemCode && safe(() => toolFitsGood(tool, firm.itemCode), true).value === false));
+    if (a && hasBadge(a, "toolBroken")) return true;
+    return !!safe(() => empToolInfo(rawEmp(id))).value?.broken;
   });
 
   const moveSteps = steps.filter(s => s.kind === "move");
@@ -1030,7 +1047,11 @@ export default function WorkforceTab({
     }
     if (toolIssueIds.length > 0) {
       rows.push(row("tools", "&#128295;", L.todayTools(toolIssueIds.length), toolIssueIds.length,
-        <GoLink label={L.wfViewCheck} onClick={() => goTo("check", "all", false)} />, ORANGE));
+        <GoLink label={L.wfViewTools} onClick={() => goTo("tools")} />, ORANGE));
+    }
+    if (toolPlan && toolPlan.moves.length > 0 && toolPlan.gainDay > 0) {
+      rows.push(row("tooldist", "&#128296;", L.todayToolDist(toolPlan.moves.length, fmt(toolPlan.gainDay, 2)), null,
+        <GoLink label={L.wfViewTools} onClick={() => goTo("tools")} />, C.green));
     }
     const planRow = !planOptimal && steps.length > 0;
     if (planRow) {
@@ -1644,6 +1665,172 @@ export default function WorkforceTab({
     );
   }
 
+  // ═════════ Werkzeug-Verteilung ═════════
+  // Who should hold which tool: moves of the threshold plan, the ranking by lever (gold/day per
+  // +10 % tool bonus) and the efficiency of today's split against the exact optimum.
+  function renderToolDist() {
+    if (!model || !toolPlan) return null;
+    const tp = toolPlan;
+    const who = id => (id == null ? L.toolDistStorageLabel : empName(id));
+    const toolLabel = t => (t.code ? `${t.code} · ${fmt(n0(t.pct), 0)} %` : `${L.toolDistStorageLabel} · ${fmt(n0(t.pct), 0)} %`);
+    const durOf = key => {
+      const r = tp.rows.find(x => x.cur?.key === key);
+      const c = r?.cur;
+      return c && isNum(c.durability) ? Math.round((c.durability / Math.max(1, n0(c.maxDurability, 100))) * 100) : null;
+    };
+    const flagChips = r => (
+      <span style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", marginLeft: 6 }}>
+        {r.handy && <Bdg color={C.green}>handy +40 %</Bdg>}
+        {r.improviser && <Bdg color={ORANGE}>improviser</Bdg>}
+        {r.away && <Bdg color={C.textDim}>{L.toolDistAway}</Bdg>}
+        {r.disabled && <Bdg color={C.textDim}>{L.bPaused}</Bdg>}
+      </span>
+    );
+    const cell = TD(false);
+    const numCell = { ...cell, textAlign: "right", whiteSpace: "nowrap" };
+    return (
+      <GlassCard glow={tp.gainDay > 0 ? C.accentGlow : undefined}>
+        <Sec icon="&#128296;">{L.toolDistTitle}</Sec>
+        <div style={{ ...dimText, marginBottom: 12 }}>{L.toolDistDesc}</div>
+
+        <div style={{ fontFamily: F.h, fontSize: 18, fontWeight: 700, color: tp.gainDay > 0 ? C.green : C.text, marginBottom: 4 }}>
+          {L.toolDistNow(fmt(tp.nowDay, 2), fmt(tp.optimumDay, 2), tp.efficiency == null ? "–" : fmt(tp.efficiency * 100, 1))}
+        </div>
+        {tp.gainDay > 0 && (
+          <div style={{ ...dimText, marginBottom: 4 }}>
+            {L.toolDistPlan(fmt(tp.gainDay, 2), tp.moves.length)}
+            {tp.optimumMoves > tp.moves.length && tp.optimumGainDay > tp.gainDay + 0.005 && <> {L.toolDistPlanFull(fmt(tp.optimumGainDay, 2), tp.optimumMoves)}</>}
+          </div>
+        )}
+        <Tip text={L.toolDistMarginalTip} wrap>
+          <div style={{ ...mutedText, cursor: "help" }}>{L.toolDistMarginal(fmt(TOOLBOX_EXPECTED_PCT, 2), fmt(tp.marginalDay, 2))} &#9432;</div>
+        </Tip>
+
+        <div style={{ display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap", marginTop: 12 }}>
+          {planHasMoves && (
+            <div>
+              <div style={{ ...mutedText, marginBottom: 4 }}>{L.toolDistBasis}</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <Btn on={toolBasisEff === "now"} color={C.accent} onClick={() => setToolBasis("now")}>{L.toolDistBasisNow}</Btn>
+                <Btn on={toolBasisEff === "plan"} color={C.accent} onClick={() => setToolBasis("plan")}>{L.toolDistBasisPlan}</Btn>
+              </div>
+            </div>
+          )}
+          <div style={{ width: 200 }}>
+            <Field label={L.toolDistMinGain} tip={L.toolDistMinGainTip}>
+              <NumInput value={settings.toolMinGainDay} step={0.05} onChange={v => updateSettings({ toolMinGainDay: v })} />
+            </Field>
+          </div>
+          <div style={{ flex: 1, minWidth: 220 }}>
+            <Field label={L.toolDistStorage} tip={L.toolDistStorageTip}>
+              <input type="text" value={settings.storageTools} placeholder="30, 19, 12" maxLength={300}
+                onChange={e => updateSettings({ storageTools: e.target.value })} style={inputStyleOf()} />
+            </Field>
+          </div>
+        </div>
+
+        <div style={{ marginTop: 14 }}>
+          {tp.moves.length === 0 ? greenBox(L.toolDistOptimal(fmt(settings.toolMinGainDay, 2))) : (
+            <>
+              <div style={{ ...mutedText, marginBottom: 6 }}>{L.toolDistMoveHint}</div>
+              {isMobile ? tp.moves.map((mv, i) => {
+                const dur = mv.storage ? null : durOf(mv.key);
+                return (
+                  <div key={mv.key} style={{ padding: "8px 10px", background: i % 2 ? C.rowAlt : "transparent", borderBottom: "1px solid rgba(255,255,255,0.04)", fontFamily: F.m, fontSize: 13 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontWeight: 700, color: C.accent }}>{toolLabel(mv)}</span>
+                      <span style={{ color: dur != null && dur < 10 ? ORANGE : C.textDim }}>{dur == null ? "" : `${dur} %`}</span>
+                    </div>
+                    <div style={{ color: C.text }}>{who(mv.fromEmpId)} &rarr; <span style={{ color: mv.toEmpId == null ? C.textDim : C.text }}>{who(mv.toEmpId)}</span></div>
+                  </div>
+                );
+              }) : (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead><tr>
+                    <th style={TH}>{L.colTool}</th>
+                    <th style={TH}>{L.colFrom}</th>
+                    <th style={TH}>{L.colTo}</th>
+                    <th style={{ ...TH, textAlign: "right" }}>{L.colDurability}</th>
+                  </tr></thead>
+                  <tbody>
+                    {tp.moves.map((mv, i) => {
+                      const dur = mv.storage ? null : durOf(mv.key);
+                      return (
+                        <tr key={mv.key} style={{ background: i % 2 ? C.rowAlt : "transparent" }}>
+                          <td style={{ ...cell, fontWeight: 700, color: C.accent, whiteSpace: "nowrap" }}>{toolLabel(mv)}</td>
+                          <td style={cell}>{who(mv.fromEmpId)}</td>
+                          <td style={{ ...cell, color: mv.toEmpId == null ? C.textDim : C.text }}>{who(mv.toEmpId)}</td>
+                          <td style={{ ...numCell, color: dur != null && dur < 10 ? ORANGE : C.textDim }}>{dur == null ? "–" : `${dur} %`}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              )}
+            </>
+          )}
+          {tp.broken.map(b => (
+            <div key={b.empId} style={{ ...dimText, color: ORANGE, marginTop: 6 }}>
+              {(b.improviser ? L.toolDistBrokenImpro : L.toolDistBroken)(empName(b.empId), b.code)}
+            </div>
+          ))}
+          {tp.leftover.length > 0 && (
+            <div style={{ ...mutedText, marginTop: 6 }}>{L.toolDistLeftover(tp.leftover.map(t => toolLabel(t)).join(", "))}</div>
+          )}
+        </div>
+
+        <div style={{ marginTop: 14 }}>
+          <Btn on={showToolRank} color={C.accent} onClick={() => setShowToolRank(v => !v)}>
+            {showToolRank ? L.toolDistRankHide : L.toolDistRankShow(tp.rows.length)}
+          </Btn>
+        </div>
+        {showToolRank && (
+          <div style={{ marginTop: 10 }}>
+            <div style={{ ...mutedText, marginBottom: 6 }}>{L.toolDistRankDesc}</div>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead><tr>
+                  <th style={{ ...TH, textAlign: "right" }}>#</th>
+                  <th style={TH}>{L.colName}</th>
+                  {!isMobile && <th style={TH}>{L.colCompany}</th>}
+                  <th style={{ ...TH, textAlign: "right" }}><Tip text={L.colLeverTip} wrap><span style={{ cursor: "help" }}>{L.colLever} &#9432;</span></Tip></th>
+                  <th style={TH}>{L.colToolNow}</th>
+                  <th style={TH}>{L.colToolPlan}</th>
+                  <th style={{ ...TH, textAlign: "right" }}>{L.colGainDay}</th>
+                </tr></thead>
+                <tbody>
+                  {tp.rows.map((r, i) => (
+                    <tr key={r.empId} style={{ background: r.changed ? C.accent + "14" : i % 2 ? C.rowAlt : "transparent" }}>
+                      <td style={{ ...numCell, color: C.textDim }}>{r.rank}</td>
+                      <td style={cell}>{r.name}{flagChips(r)}</td>
+                      {!isMobile && <td style={{ ...cell, color: C.textDim }}>{firmLabel(r.firmId)}</td>}
+                      <td style={{ ...numCell, fontWeight: 700 }}>{fmt(r.lever * 10, 2)}</td>
+                      <td style={{ ...cell, whiteSpace: "nowrap", color: r.cur?.broken ? ORANGE : C.text }}>
+                        {r.cur ? (r.cur.broken ? `${r.cur.code} · ${L.toolBroken}` : toolLabel(r.cur)) : "–"}
+                      </td>
+                      <td style={{ ...cell, whiteSpace: "nowrap", color: r.changed ? C.accent : C.textDim }}>
+                        {r.next ? toolLabel(r.next) : "–"}
+                        {r.changed && r.next && r.next.fromEmpId != null && r.next.fromEmpId !== r.empId && (
+                          <div style={{ fontSize: 11, color: C.textMuted }}>{L.toolDistFrom(empName(r.next.fromEmpId))}</div>
+                        )}
+                      </td>
+                      <td style={{ ...numCell, color: r.gainDay > 0.005 ? C.green : r.gainDay < -0.005 ? C.red : C.textDim }}>
+                        {Math.abs(r.gainDay) < 0.005 ? "–" : signed(r.gainDay, 2)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+        <div style={{ ...mutedText, marginTop: 10 }}>{L.toolDistAssumption}</div>
+      </GlassCard>
+    );
+  }
+
   // ═════════ View: Werkzeug & Manager (§7.6) ═════════
   function renderTools() {
     const found = isNum(toolBal?.foundPerDay) ? toolBal.foundPerDay : kpi.toolboxesDay;
@@ -1671,6 +1858,7 @@ export default function WorkforceTab({
 
     return (
       <div>
+        {renderToolDist()}
         <GlassCard>
           <Sec icon="&#127873;">{L.toolBalanceTitle}</Sec>
           <Tip text={L.toolBalanceTip} wrap>

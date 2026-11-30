@@ -22,6 +22,11 @@
 //     pauses aging and training). Retirement is a RANDOM EVENT from age 65,
 //     repeating every 10 days, with keep odds falling 5 points per year over
 //     65 — never a hard cutoff. survivalCurve() models it.
+//   - Tools (update of late Nov 2026): the six tool families are gone, every tool works
+//     in every company. Client build 1796038424821 checks fit as `!!good && isTool(code)`
+//     and never reads the old good→family table; live check 2026-11-30: a caliper4 gives
+//     +30 % in a concrete company, a flask3 +19 % in a steel company. Tools still carry
+//     their old codes (hammer4, flask3, …) and roll 3–6/7–12/13–20/21–30/31–45/46–65 %.
 //   - Wage is set by the NPC: ≈ production/4 × ppMoneyValue × expectation
 //     (0.7–1.3; greedy +20 %, modest −15 %, climber drifts +0.02/week).
 //     Live data (39/39) prices the stat WITHOUT trait flats ("bt" basis);
@@ -75,16 +80,9 @@ export const RULES = {
   outputVarianceSpread: 0.1,     // hourly output varies ±10 % around the estimate
 };
 
-// Goods each tool family boosts (from the game client). A tool in a company making another
-// good sits idle.
-export const TOOL_FAMILY_GOODS = {
-  sickle: ["grain", "livestock", "coca", "wood", "fish"],
-  pickaxe: ["limestone", "iron", "lead", "petroleum"],
-  skillet: ["bread", "steak", "cookedFish"],
-  hammer: ["steel", "concrete"],
-  flask: ["oil", "paper", "cocain"],
-  caliper: ["lightAmmo", "ammo", "heavyAmmo"],
-};
+// Trait percents that hang on holding a tool (client trait table, unchanged by the update):
+// handy +40 % while holding an unbroken tool, improviser +25 % while holding none.
+export const TOOL_TRAIT_PCT = { handy: 40, improviser: 25 };
 
 // Company decisions (product/region) are evaluated day by day for this long; after it every
 // temporary effect of such a change is over: specialization rebuilds in ≤ 20 days, veteran
@@ -257,16 +255,23 @@ export function empToolInfo(emp) {
   };
 }
 
+// Since the tool update every tool fits every good (kept as a function so callers stay
+// readable and a future restriction has one place to live).
 export function toolFitsGood(tool, itemCode) {
-  const goods = TOOL_FAMILY_GOODS[String(tool.code).replace(/\d+$/, "")];
-  return !goods || goods.includes(itemCode);
+  return !!tool;
 }
 
-// Bonus the tool would give in a company making itemCode: its rolled percent, unless it is
-// broken or belongs to another tool family.
+// Bonus the tool would give in a company making itemCode: its rolled percent, unless broken.
 export function toolBonusFor(tool, itemCode) {
-  if (!tool || tool.broken || !toolFitsGood(tool, itemCode)) return 0;
+  if (!tool || tool.broken) return 0;
   return tool.rolled ?? tool.bonus ?? 0;
+}
+
+// Production percent an employee gets from holding a tool with `pct` (null = no tool) — the
+// tool itself plus handy/improviser. Relative values are what the tool planner compares.
+export function toolSlotPercent(emp, pct, broken = false) {
+  if (pct == null) return hasTrait(emp, "improviser") ? TOOL_TRAIT_PCT.improviser : 0;
+  return (broken ? 0 : pct) + (hasTrait(emp, "handy") && !broken ? TOOL_TRAIT_PCT.handy : 0);
 }
 
 export function toolBonusNow(tool, itemCode) {
@@ -493,8 +498,7 @@ export function marginalWagePerPoint(emp, basis = "total", ppm = 0.1, nowMs = Da
 // Place: { companyId, itemCode, itemType, g, isCore, regionCountry, regionInitialCountry,
 //          taxPct, storageLevel, storageFull, unpaid, regionAttacked, managerPct,
 //          engineLevel, disabled }
-// t:     { nowMs, d = 0, moved = false, steady = false, keepTool = false,
-//          specializationOverride? }
+// t:     { nowMs, d = 0, moved = false, steady = false, specializationOverride? }
 //
 // contextEffects returns everything that CHANGES with the place or the coworkers:
 //   { flat, pct, hap, luck, engineDouble, codes: [{code, kind, value}] }
@@ -670,20 +674,13 @@ export function contextEffects(emp, place, coworkers, t = {}) {
   for (const c of cw.codes) add(c.code, c.kind, c.value);
   engineDouble = cw.engineDouble;
 
-  // 4: tool. Without a move the game's current bonus applies; with a move (or product change)
-  // the tool only works if it fits, and returning an unfitting tool flips handy/improviser.
+  // 4: tool. Every tool works everywhere, so it travels with the employee. Without a move the
+  // game's current bonus applies; after a move or product change the rolled percent.
   const tool = empToolInfo(emp);
-  const movedGood = !!t.moved;
-  let toolPct = 0, toolHeld = !!tool;
-  if (tool) {
-    if (!movedGood) toolPct = toolBonusNow(tool, itemCode);
-    else if (t.keepTool) { toolPct = toolFitsGood(tool, itemCode) ? toolBonusFor(tool, itemCode) : 0; }
-    else if (toolFitsGood(tool, itemCode)) toolPct = toolBonusFor(tool, itemCode);
-    else { toolPct = 0; toolHeld = false; } // returned to the inventory
-  }
+  const toolPct = !tool ? 0 : t.moved ? toolBonusFor(tool, itemCode) : toolBonusNow(tool, itemCode);
   add("tool", "pct", toolPct);
-  if (hasTrait(emp, "handy") && toolHeld && !tool?.broken) add("handy", "pct", 40);
-  if (hasTrait(emp, "improviser") && !toolHeld) add("improviser", "pct", 25);
+  if (hasTrait(emp, "handy") && tool && !tool.broken) add("handy", "pct", TOOL_TRAIT_PCT.handy);
+  if (hasTrait(emp, "improviser") && !tool) add("improviser", "pct", TOOL_TRAIT_PCT.improviser);
 
   // 5: specialization — each good keeps its stored value; it grows +1 %/day (quickStudy ×2)
   // in whichever good is worked.
@@ -915,7 +912,7 @@ function placeFromCtx(ctx) {
 }
 
 // PP per hour if the employee worked under other conditions. `change` accepts the legacy
-// fields (itemCode, itemType, isCore, taxPct, toolReturned, specialization, happinessDelta,
+// fields (itemCode, itemType, isCore, taxPct, specialization, happinessDelta,
 // bonusDelta, statDelta) plus `place` (full target Place), `coworkers` (target roster),
 // `coworkersCur` (today's roster), `day` and `moved`. Without a coworker list the coworker
 // effects stay exactly as the API reports them (they cancel out of the comparison).
@@ -938,7 +935,6 @@ export function projectEmployeePPH(emp, ctx, change = {}, nowMs = Date.now()) {
     moved: movedGood,
     transferred: change.transferred ?? change.moved ?? false, // a product change is no transfer
     steady: !!change.steady,
-    keepTool: change.toolReturned === false,
     specializationOverride: change.specialization,
   };
   let pph = pphAt(emp, neutral, placeTgt, change.coworkers ?? coworkersCur, t);
