@@ -27,6 +27,7 @@
  *                                             should reject (throw) on failure so the tab can show wfLoadError
  * @param {boolean}  props.reloading           true while onReload runs
  * @param {() => string} props.getEmployeeStateText  the dashboard's explanation for employeeStatus ≠ ok
+ * @param {number}   props.steelPrice          market price of steel (tool crafting costs tool scraps + steel), 0 if unknown
  *
  * Navigation from outside (B13 banner): write localStorage "warera_workforce_view" = "check" and
  * "warera_workforce_check_filter" = "fire" before switching to the tab; both are read on mount.
@@ -36,12 +37,13 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import { C, F, setThemeVars, glass, fmt, GlassCard, Sec, Bdg, Tip, Btn, getTH, getTD, apiCall } from "./shared.jsx";
 import {
   traitList, hasTrait, formatCodeName, RULES, empQuitChance, empHappiness, isAway, hasLeft, statValue,
-  empToolInfo, toolFitsGood, empWagePerHour,
+  empToolInfo, empWagePerHour,
 } from "./employee-model.js";
 import {
   OPT_DEFAULTS, buildWorkforceModel, optimizeDistribution, buildMoveSequence, evaluatePlan, adviseAll,
-  trainingEV, candidateValue, minCandidate, managerROI, toolboxBalance, toolboxValueEstimate,
+  trainingEV, candidateValue, minCandidate, managerROI,
 } from "./employee-optimizer.js";
+import { toolWorkersFromModel, planToolEconomy, tierMeanPct } from "./tool-economy.js";
 
 // ── Constants ──
 const LS_SETTINGS = "warera_workforce_settings";
@@ -99,6 +101,8 @@ function settingsDefaults() {
     retirementPolicy: o.retirementPolicy || "convince",
     toolboxValue: n0(o.toolboxValue, 0),
     energyPrice: isNum(o.energyPrice) ? o.energyPrice : null,
+    toolScrapStock: 0,
+    toolStockDays: 14,
     pins: [],
     locks: [],
     onlyPaybackBeforeRetire: true,
@@ -114,6 +118,8 @@ function loadSettings() {
     retirementPolicy: s.retirementPolicy === "notNow" || s.retirementPolicy === "convince" ? s.retirementPolicy : d.retirementPolicy,
     toolboxValue: isNum(s.toolboxValue) && s.toolboxValue >= 0 ? s.toolboxValue : d.toolboxValue,
     energyPrice: isNum(s.energyPrice) && s.energyPrice >= 0 ? s.energyPrice : null,
+    toolScrapStock: isNum(s.toolScrapStock) && s.toolScrapStock >= 0 ? s.toolScrapStock : d.toolScrapStock,
+    toolStockDays: isNum(s.toolStockDays) && s.toolStockDays >= 0 ? s.toolStockDays : d.toolStockDays,
     pins: Array.isArray(s.pins) ? s.pins.map(String) : [],
     locks: Array.isArray(s.locks) ? s.locks.map(String) : [],
     onlyPaybackBeforeRetire: typeof s.onlyPaybackBeforeRetire === "boolean" ? s.onlyPaybackBeforeRetire : d.onlyPaybackBeforeRetire,
@@ -378,7 +384,7 @@ function EmpDetail({ r, ctx }) {
 export default function WorkforceTab({
   L, theme, firmsInput, employeesByCompany, employeeStatus, events, eventStatus, summary, ppm, ppmEstimated,
   userSkills, prodSkillLevel, apiKeySet, onReload, reloading, getEmployeeStateText,
-  scrapPrice = 0, // market price of "scraps" (tools destroy into scraps → toolbox scrap floor)
+  steelPrice = 0, // market price of steel (crafting a tool costs tool scraps plus steel)
 }) {
   if (theme) setThemeVars(theme);
   const isMobile = useIsMobile();
@@ -400,6 +406,7 @@ export default function WorkforceTab({
   const [expandedEmp, setExpandedEmp] = useState(null);
   const [sort, setSort] = useState({ key: "verdict", dir: 1 });
   const [showBeforeAfter, setShowBeforeAfter] = useState(false);
+  const [showAllToolRows, setShowAllToolRows] = useState(false);
   const [reloadError, setReloadError] = useState(null);
   const [doneState, setDoneState] = useState(() => loadLS(LS_DONE, { hash: null, done: [] }));
 
@@ -511,8 +518,18 @@ export default function WorkforceTab({
     for (const a of advice) m.set(String(a.empId), a);
     return m;
   }, [advice]);
-  const toolBal = useMemo(() => (model ? safe(() => toolboxBalance(summary, model)).value : null), [model, summary]);
-  const calcError = modelRes.error || distRes.error || stepsRes.error || evalRes.error || adviceRes.error;
+  // Tool economy (v0.28.6): toolbox income → tool scraps → which tiers to keep, dismantle and craft.
+  // The boxes come from the employees' Luck (equal to the API's toolboxesPerHour; paused firms find none).
+  const toolPlanRes = useMemo(() => (model ? safe(() => planToolEconomy({
+    workers: toolWorkersFromModel(model),
+    boxesPerDay: null,
+    steelPrice: n0(steelPrice),
+    stockScraps: n0(settings.toolScrapStock),
+    stockDays: n0(settings.toolStockDays),
+    minSwapGainDay: settings.minGainPerMoveDay,
+  })) : { value: null, error: null }), [model, steelPrice, settings.toolScrapStock, settings.toolStockDays, settings.minGainPerMoveDay]);
+  const toolPlan = toolPlanRes.value;
+  const calcError = modelRes.error || distRes.error || stepsRes.error || evalRes.error || adviceRes.error || toolPlanRes.error;
 
   // ── Lookup helpers for rendering ──
   const empName = id => {
@@ -551,8 +568,6 @@ export default function WorkforceTab({
       case "climber": return { text: L.bClimber, color: ORANGE };
       case "paused": return { text: L.bPaused, color: C.textDim };
       case "toolBroken": return { text: L.bToolBroken, color: ORANGE };
-      case "toolMismatch": return { text: L.bToolMismatch, color: ORANGE };
-      case "toolReturns": return { text: L.bToolReturns, color: C.textDim };
       case "loss": return { text: L.bLoss, color: C.red };
       case "trainToday": return { text: L.bTrainToday, color: C.blue };
       case "uncertain": return { text: L.bUncertain, color: C.purple };
@@ -576,7 +591,6 @@ export default function WorkforceTab({
       case "specLoss": return a ? L.warnSpec(...a) : L.warnSpec(nameOf(p.empId ?? p.name), p.good, fmt(n0(p.pct), 0), p.good2);
       case "pairSplit": return a ? L.warnPair(...a) : L.warnPair(nameOf(p.a ?? p.empId), nameOf(p.b ?? p.withEmpId ?? p.partnerId));
       case "nemesisJoin": return a ? L.warnNemesis(...a) : L.warnNemesis(nameOf(p.a ?? p.empId), nameOf(p.b ?? p.withEmpId ?? p.nemesisId));
-      case "toolReturned": return a ? L.warnTool(...a) : L.warnTool(p.tool, fmt(n0(p.pct), 0), p.good);
       case "veteranReset": return L.warnVeteran;
       case "loneEngine": return L.warnEngine;
       case "disabledTarget": return L.warnDisabled;
@@ -609,13 +623,13 @@ export default function WorkforceTab({
     return a ? hasBadge(a, "trainToday") || (a.verdict === "train" && rawTrainable(rawEmp(id))) : rawTrainable(rawEmp(id));
   };
   const trainableIds = activeIds.filter(isTrainable);
+  // Worn-out tools: since v0.28.6 they count as no tool, so they should be dismantled and
+  // replaced. (Every tool fits every good since v0.28.5, so there is no mismatch anymore.)
   const toolIssueIds = activeIds.filter(id => {
     const a = adviceById.get(String(id));
-    if (a && (hasBadge(a, "toolBroken") || hasBadge(a, "toolMismatch"))) return true;
-    const emp = rawEmp(id);
-    const tool = safe(() => empToolInfo(emp)).value;
-    const firm = firmOf(index.empById.get(id)?.firmId);
-    return !!tool && (tool.broken || (firm?.itemCode && safe(() => toolFitsGood(tool, firm.itemCode), true).value === false));
+    if (a && hasBadge(a, "toolBroken")) return true;
+    const tool = safe(() => empToolInfo(rawEmp(id))).value;
+    return !!tool?.broken;
   });
 
   const moveSteps = steps.filter(s => s.kind === "move");
@@ -1645,10 +1659,310 @@ export default function WorkforceTab({
   }
 
   // ═════════ View: Werkzeug & Manager (§7.6) ═════════
+  // Tool economy (v0.28.6): the numbers come from tool-economy.js.
+  const tierLabel = t => (t > 0 ? (Array.isArray(L.teTierNames) && L.teTierNames[t - 1]) || `T${t}` : L.teNoTool);
+  const tierColor = t => (t > 0 ? [C.textDim, C.green, C.blue, C.purple, ORANGE, C.red][t - 1] || C.text : C.textMuted);
+  const toolStat = (key, label, value, tip, color) => (
+    <div key={key} style={{ ...glass(0.04, 8), borderRadius: 8, padding: "10px 12px" }}>
+      <div style={{ fontFamily: F.h, fontSize: 12, fontWeight: 700, color: C.textMuted, letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 4 }}>
+        {tip ? <Tip text={tip} wrap pos="bottom"><span style={{ cursor: "help" }}>{label} &#9432;</span></Tip> : label}
+      </div>
+      <div style={{ fontFamily: F.h, fontSize: 19, fontWeight: 700, color: color || C.text }}>{value}</div>
+    </div>
+  );
+  const coverText = c => (!isNum(c) || c >= 10 ? "> 1000 %" : fmt(c * 100, 0) + " %");
+
+  function renderToolEconomy() {
+    const tp = toolPlan;
+    if (!tp) {
+      return (
+        <GlassCard>
+          <Sec icon="&#129520;">{L.teTitle}</Sec>
+          <div style={dimText}>{toolPlanRes.error ? L.wfCalcError(toolPlanRes.error) : L.teNoData}</div>
+        </GlassCard>
+      );
+    }
+    const cur = tp.current;
+    const boxValueR = Math.round(n0(tp.boxValue) * 100) / 100;
+    const nameById = new Map(tp.workers.map(w => [String(w.id), w.name]));
+    const whoName = (id, spare) => (id == null ? (spare ? L.teSpare : L.teStorage) : nameById.get(String(id)) || empName(id));
+    const toolText = tl => `${formatCodeName(tl.code)} ${fmt(n0(tl.rolled), 0)} %`;
+    const mixText = w => (w.mix || []).filter(x => x.share >= 0.005).map(x => `${tierLabel(x.tier)} ${fmt(x.share * 100, 0)} %`).join(" / ");
+    const moves = Array.isArray(tp.swaps?.moves) ? tp.swaps.moves : [];
+    const mixCounts = tp.tiers.filter(a => a.workers >= 0.05).map(a => `${fmt(a.workers, 1)} × ${tierLabel(a.tier)}`);
+    const noTool = tp.workers.filter(w => w.hours > 0 && w.target === 0 && !w.mix).length;
+    if (noTool) mixCounts.push(`${noTool} × ${L.teNoTool}`);
+
+    // Per worker (tool-economy.js): the tool after the free reshuffle against the plan's tier.
+    const rows = [...tp.workers].sort((a, b) => n0(b.valuePct) - n0(a.valuePct))
+      .map(w => ({ w, id: String(w.id), recv: w.gets || null, give: w.gives || null, hint: w.action }));
+    const isAction = r => !["fits", "none", "paused", "later"].includes(r.hint) || !!r.recv || !!r.give;
+    const actionRows = rows.filter(isAction);
+    const shownRows = showAllToolRows ? rows : actionRows;
+    const hintInfo = r => {
+      const t = tierLabel(r.w.target);
+      switch (r.hint) {
+        case "fits": return { color: C.green, text: L.teHintFits };
+        case "none": return { color: C.textMuted, text: L.teHintNone };
+        case "paused": return { color: C.textMuted, text: L.tePaused };
+        case "broken": return { color: C.red, text: L.teHintBroken(t) };
+        case "brokenDrop": return { color: C.red, text: L.teHintBrokenDrop };
+        case "remove": return { color: ORANGE, text: L.teHintRemove };
+        case "give": return { color: C.blue, text: L.teHintGive(t) };
+        case "up": return { color: C.accent, text: L.teHintUp(t) };
+        case "down": return { color: ORANGE, text: L.teHintDown(t) };
+        case "later": return { color: C.textDim, text: L.teHintLater(t) };
+        default: return { color: C.textMuted, text: "" };
+      }
+    };
+    const swapLine = r => (r.recv ? L.teGets(toolText(r.recv), whoName(r.recv.from))
+      : r.give ? L.teGives(toolText(r.give), whoName(r.give.to, r.give.spare))
+      : ["up", "down", "remove"].includes(r.hint) && r.w.toolAfter
+        ? `${r.w.oldTool === "spare" ? L.teOldSpare(tierLabel(r.w.toolAfter.tier)) : L.teOldDismantle} · ${L.teSwitchGain(fmt(n0(r.w.switchGainPerDay), 2))}`
+        : null);
+    const nowCell = w => (!w.tool ? <span style={{ color: C.textMuted }}>–</span> : (
+      <span style={{ whiteSpace: "nowrap" }}>
+        <span style={{ color: tierColor(w.tool.tier), fontWeight: 700 }}>{formatCodeName(w.tool.code)}</span> {fmt(n0(w.tool.rolled), 0)} %{" "}
+        <span style={{ color: w.tool.broken ? C.red : C.textMuted }}>· {w.tool.broken ? L.teBroken : fmt(n0(w.tool.durability) * 100, 0) + " %"}</span>
+      </span>
+    ));
+    const targetCell = w => (
+      <span>
+        <span style={{ color: tierColor(w.target), fontWeight: 700 }}>{w.hours > 0 ? tierLabel(w.target) : "–"}</span>
+        {w.mix && <span style={{ color: C.textMuted }}> · {mixText(w)}</span>}
+        {isNum(w.rerollBelow) && <span style={{ color: C.textMuted }}> · {L.teRerollBelow(fmt(w.rerollBelow, 0))}</span>}
+      </span>
+    );
+    const traitTags = w => [w.handy && "handy", w.improviser && "improviser", w.scavenger && "scavenger"].filter(Boolean).join(" · ");
+
+    const policy = tp.tiers.map(a => {
+      const rule = a.toolsPerDay <= 1e-6 ? "dismantle" : a.craftPerDay > 1e-6 ? "keepCraft" : a.dismantleFreshPerDay > 1e-6 ? "partly" : "keep";
+      return { a, rule };
+    });
+    const ruleInfo = {
+      dismantle: { color: C.textMuted, text: L.teRuleDismantle },
+      partly: { color: C.blue, text: L.teRulePartly },
+      keep: { color: C.green, text: L.teRuleKeep },
+      keepCraft: { color: C.accent, text: L.teRuleKeepCraft },
+    };
+    const rerolls = tp.tiers.filter(a => a.toolsPerDay > 1e-6 && isNum(a.rerollKeepFrom));
+    const wk = v => fmt(n0(v) * 7, 2);
+    const tdS = (extra = {}) => ({ ...TD(false), fontSize: 13, ...extra });
+    const tdN = (extra = {}) => tdS({ whiteSpace: "nowrap", ...extra });
+
+    return (
+      <>
+        <GlassCard>
+          <Sec icon="&#129520;">{L.teTitle}</Sec>
+          <div style={{ ...dimText, marginBottom: 12 }}>{L.teDesc}</div>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 12 }}>
+            {toolStat("boxes", L.teBoxes, fmt(tp.boxesPerDay, 2), L.teBoxesTip(fmt(tp.expectedBoxPct, 1)))}
+            {toolStat("income", L.teScrapIncome, fmt(tp.scrapIncome, 1), L.teScrapIncomeTip(fmt(tp.expectedBoxScrap, 1)), C.accent)}
+            {toolStat("need", L.teNeed, fmt(tp.toolsNeedPerDay, 2), L.teNeedTip)}
+            {toolStat("lambda", L.teLambda, fmt(tp.lambda, 4) + " G", L.teLambdaTip)}
+            {toolStat("box", L.teBoxValue, fmt(tp.boxValue, 2) + " G", L.teBoxValueTip(fmt(tp.lambda * tp.expectedBoxScrap, 2), fmt(tp.steelSavedPerBox, 2)), C.green)}
+            {toolStat("luck", L.teLuckPoint, fmt(tp.luckPointPerDay, 3) + " G", L.teLuckPointTip)}
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, marginBottom: 10 }}>
+            <span style={dimText}>{L.teNow(fmt(cur.withTool, 0), fmt(cur.scrapPerDay, 1), fmt(cur.gainPerDay, 2))}</span>
+            {cur.scrapPerDay > tp.budget + 0.5 && <span style={{ ...dimText, color: ORANGE }}>{L.teNowDeficit(fmt(cur.scrapPerDay - tp.budget, 1))}</span>}
+            {cur.broken > 0 && <span style={{ ...dimText, color: C.red }}>{L.todayTools(cur.broken)}</span>}
+            <span style={{ ...dimText, color: C.green }}>{L.tePlan(fmt(tp.scrapUsePerDay, 1), fmt(tp.gainPerDay, 2), fmt(tp.steelCostPerDay, 2), fmt(tp.netGainPerDay, 2))}</span>
+            {!tp.binding && <span style={mutedText}>{L.teNotBinding(fmt(tp.surplusPerDay, 1))}</span>}
+            {!tp.solved && <span style={{ ...dimText, color: C.red }}>{L.teLpFailed}</span>}
+          </div>
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}>
+            <span style={dimText}>{L.teBoxValueSetting(fmt(n0(settings.toolboxValue), 2))}</span>
+            {Math.abs(n0(settings.toolboxValue) - boxValueR) > 0.005 && (
+              <Btn color={C.green} onClick={() => updateSettings({ toolboxValue: boxValueR })}>{L.teApplyBoxValue(fmt(boxValueR, 2))}</Btn>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <div style={{ width: 200 }}>
+              <Field label={L.teStock} tip={L.teStockTip}>
+                <NumInput value={settings.toolScrapStock} step={10} onChange={v => updateSettings({ toolScrapStock: v })} />
+              </Field>
+            </div>
+            <div style={{ width: 200 }}>
+              <Field label={L.teStockDays} tip={L.teStockDaysTip}>
+                <NumInput value={settings.toolStockDays} step={1} onChange={v => updateSettings({ toolStockDays: v })} />
+              </Field>
+            </div>
+          </div>
+          <div style={mutedText}>{n0(steelPrice) > 0 ? L.teSteelLine(fmt(steelPrice, 3)) : L.teSteelUnknown}</div>
+        </GlassCard>
+
+        <GlassCard>
+          <Sec icon="&#127919;">{L.teUniformTitle}</Sec>
+          <div style={{ ...dimText, marginBottom: 10 }}>{L.teUniformDesc}</div>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead><tr>
+                <th style={TH}>{L.teColTier}</th>
+                <th style={TH}>{L.teColMeanPct}</th>
+                <th style={TH}>{L.teColScrapDay}</th>
+                <th style={TH}><Tip text={L.teColCoverageTip} wrap pos="bottom"><span style={{ cursor: "help" }}>{L.teColCoverage} &#9432;</span></Tip></th>
+                <th style={TH}>{L.teColGainDay}</th>
+                <th style={TH}>{L.teColSteelDay}</th>
+                <th style={TH}>{L.teColNetDay}</th>
+              </tr></thead>
+              <tbody>
+                {tp.uniform.map((u, i) => {
+                  const ok = u.coverage >= 1 - 1e-9;
+                  const best = u.tier === tp.selfSufficientTier;
+                  return (
+                    <tr key={u.tier} style={{ background: i % 2 ? C.rowAlt : "transparent" }}>
+                      <td style={tdN({ color: tierColor(u.tier), fontWeight: best ? 700 : 400 })}>{tierLabel(u.tier)}{best ? " ★" : ""}</td>
+                      <td style={tdN()}>+{fmt(tierMeanPct(u.tier), 1)} %</td>
+                      <td style={tdN()}>{fmt(u.scrapPerDay, 1)}</td>
+                      <td style={tdN({ fontWeight: 700, color: ok ? C.green : ORANGE })}>{coverText(u.coverage)}</td>
+                      <td style={tdN({ color: ok ? C.text : C.textMuted })}>{fmt(u.gainPerDay, 2)} G</td>
+                      <td style={tdN({ color: ok ? C.text : C.textMuted })}>{fmt(u.steelPerDay, 2)}</td>
+                      <td style={tdN({ color: ok ? C.text : C.textMuted })}>{fmt(u.netPerDay, 2)} G</td>
+                    </tr>
+                  );
+                })}
+                <tr style={{ borderTop: "2px solid " + C.inputBorder }}>
+                  <td style={tdN({ fontWeight: 700, color: C.green })}>{L.teMixRow}</td>
+                  <td style={tdN({ color: C.textMuted })}>–</td>
+                  <td style={tdN()}>{fmt(tp.scrapUsePerDay, 1)}</td>
+                  <td style={tdN({ fontWeight: 700, color: C.green })}>{tp.scrapUsePerDay > 0 ? coverText(tp.budget / tp.scrapUsePerDay) : "–"}</td>
+                  <td style={tdN({ fontWeight: 700 })}>{fmt(tp.gainPerDay, 2)} G</td>
+                  <td style={tdN()}>{fmt(tp.steelPerDay, 2)}</td>
+                  <td style={tdN({ fontWeight: 700, color: C.green })}>{fmt(tp.netGainPerDay, 2)} G</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 10 }}>
+            {tp.selfSufficientTier > 0 && <span style={dimText}>{L.teSelfSufficient(tierLabel(tp.selfSufficientTier))}</span>}
+            {mixCounts.length > 0 && <span style={{ ...dimText, color: C.green }}>{L.teMixCounts(mixCounts.join(", "))}</span>}
+            <span style={mutedText}>{L.teUniformNote}</span>
+          </div>
+        </GlassCard>
+
+        <GlassCard>
+          <Sec icon="&#9851;">{L.tePolicyTitle}</Sec>
+          <div style={{ ...dimText, marginBottom: 10 }}>{L.tePolicyDesc}</div>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead><tr>
+                <th style={TH}>{L.teColTier}</th>
+                <th style={TH}>{L.teColFoundWeek}</th>
+                <th style={TH}>{L.teColKeepWeek}</th>
+                <th style={TH}>{L.teColDismantleWeek}</th>
+                <th style={TH}>{L.teColCraftWeek}</th>
+                <th style={TH}>{L.teColSteelWeek}</th>
+                <th style={TH}><Tip text={L.teColFoundValueTip} wrap pos="bottom"><span style={{ cursor: "help" }}>{L.teColFoundValue} &#9432;</span></Tip></th>
+                <th style={TH}>{L.teColRule}</th>
+              </tr></thead>
+              <tbody>
+                {policy.map(({ a, rule }, i) => (
+                  <tr key={a.tier} style={{ background: i % 2 ? C.rowAlt : "transparent" }}>
+                    <td style={tdN({ color: tierColor(a.tier), fontWeight: 700 })}>{tierLabel(a.tier)}</td>
+                    <td style={tdN()}>{wk(a.supplyPerDay)}</td>
+                    <td style={tdN({ color: a.keptPerDay > 1e-6 ? C.text : C.textMuted })}>{wk(a.keptPerDay)}</td>
+                    <td style={tdN({ color: a.dismantleFreshPerDay > 1e-6 ? C.text : C.textMuted })}>{wk(a.dismantleFreshPerDay)}</td>
+                    <td style={tdN({ color: a.craftPerDay > 1e-6 ? C.accent : C.textMuted, fontWeight: a.craftPerDay > 1e-6 ? 700 : 400 })}>{wk(a.craftPerDay)}</td>
+                    <td style={tdN({ color: a.steelPerDay > 1e-6 ? C.text : C.textMuted })}>{wk(a.steelPerDay)}</td>
+                    <td style={tdN()}>{fmt(a.foundToolValue, 2)} G</td>
+                    <td style={tdN()}><Bdg color={ruleInfo[rule].color}>{ruleInfo[rule].text}</Bdg></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 10 }}>
+            {rerolls.length > 0
+              ? rerolls.map(a => <span key={a.tier} style={dimText}>{L.teRerollLine(tierLabel(a.tier), fmt(a.rerollKeepFrom, 0))}</span>)
+              : <span style={dimText}>{L.teRerollNever}</span>}
+            <span style={mutedText}>{L.tePolicyNote}</span>
+          </div>
+        </GlassCard>
+
+        <GlassCard>
+          <Sec icon="&#128260;">{L.teSwapsTitle}</Sec>
+          {moves.length === 0 ? <div style={dimText}>{L.teSwapsNone}</div> : (
+            <>
+              <div style={{ ...dimText, marginBottom: 8 }}>{L.teSwapsDesc(fmt(n0(tp.swaps.gainPerDay), 2), fmt(settings.minGainPerMoveDay, 2))}</div>
+              {moves.map((m, i) => (
+                <div key={m.toolId || i} style={{ ...dimText, padding: "6px 0", borderTop: i ? "1px solid " + C.inputBorder : "none", display: "flex", gap: 8, flexWrap: "wrap", alignItems: "baseline" }}>
+                  <span style={{ color: tierColor(m.tier), fontWeight: 700 }}>{formatCodeName(m.code)}</span>
+                  <span>{L.teSwapTool(fmt(n0(m.rolled), 0), fmt(n0(m.durability) * 100, 0))}</span>
+                  <span style={{ color: C.text }}>{whoName(m.from)} &rarr; {whoName(m.to, m.spare)}</span>
+                </div>
+              ))}
+            </>
+          )}
+        </GlassCard>
+
+        <GlassCard>
+          <Sec icon="&#128101;">{L.teWorkersTitle}</Sec>
+          <div style={{ ...dimText, marginBottom: 10 }}>{L.teWorkersDesc}</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+            <Btn on={!showAllToolRows} color={C.accent} onClick={() => setShowAllToolRows(false)}>{L.teOnlyActions(actionRows.length)}</Btn>
+            <Btn on={showAllToolRows} color={C.accent} onClick={() => setShowAllToolRows(true)}>{L.teAllWorkers(rows.length)}</Btn>
+          </div>
+          {shownRows.length === 0 ? greenBox(L.teAllFit) : isMobile ? (
+            shownRows.map(r => {
+              const h = hintInfo(r);
+              const sl = swapLine(r);
+              return (
+                <div key={r.id} style={{ ...glass(0.04, 8), borderRadius: 8, padding: "10px 12px", marginBottom: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
+                    <span style={{ fontFamily: F.m, fontSize: 13, color: C.text }}>{r.w.name}</span>
+                    <Bdg color={h.color}>{h.text}</Bdg>
+                  </div>
+                  <div style={{ ...mutedText, marginTop: 2 }}>{firmLabel(r.w.firmId)} · {L.teValuePct(fmt(n0(r.w.valuePct), 3))}{traitTags(r.w) ? " · " + traitTags(r.w) : ""}</div>
+                  <div style={{ ...dimText, marginTop: 4 }}>{L.teColNow}: {nowCell(r.w)}</div>
+                  <div style={dimText}>{L.teColTarget}: {targetCell(r.w)}</div>
+                  {sl && <div style={{ ...dimText, color: C.blue, marginTop: 2 }}>{sl}</div>}
+                </div>
+              );
+            })
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead><tr>
+                  <th style={TH}>{L.colEmployee}</th>
+                  <th style={TH}>{L.colCompany}</th>
+                  <th style={{ ...TH, whiteSpace: "nowrap" }}><Tip text={L.teColValueTip} wrap pos="bottom"><span style={{ cursor: "help" }}>{L.teColValue} &#9432;</span></Tip></th>
+                  <th style={TH}>{L.teColNow}</th>
+                  <th style={TH}>{L.teColTarget}</th>
+                  <th style={TH}>{L.teColStep}</th>
+                </tr></thead>
+                <tbody>
+                  {shownRows.map((r, i) => {
+                    const h = hintInfo(r);
+                    const sl = swapLine(r);
+                    return (
+                      <tr key={r.id} style={{ background: i % 2 ? C.rowAlt : "transparent" }}>
+                        <td style={tdS()}>
+                          {r.w.name}
+                          {traitTags(r.w) && <div style={mutedText}>{traitTags(r.w)}</div>}
+                        </td>
+                        <td style={tdS({ fontSize: 12 })}>{firmLabel(r.w.firmId)}</td>
+                        <td style={tdS({ whiteSpace: "nowrap" })}>{fmt(n0(r.w.valuePct), 3)} G</td>
+                        <td style={tdS()}>{nowCell(r.w)}</td>
+                        <td style={tdS()}>{targetCell(r.w)}</td>
+                        <td style={tdS()}>
+                          <Bdg color={h.color}>{h.text}</Bdg>
+                          {sl && <div style={{ ...mutedText, color: C.blue, marginTop: 3 }}>{sl}</div>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div style={{ ...mutedText, marginTop: 10 }}>{L.teWorkersNote}</div>
+        </GlassCard>
+      </>
+    );
+  }
+
   function renderTools() {
-    const found = isNum(toolBal?.foundPerDay) ? toolBal.foundPerDay : kpi.toolboxesDay;
-    const need = toolBal?.needPerDay;
-    const state = toolBal?.state;
     const rate = isNum(mgrRateInput) ? mgrRateInput : mgr?.medianRate;
     const mgrRows = mgr ? firms.filter(f => mgr.points[String(f.id)]).map(f => {
       const pt = mgr.points[String(f.id)];
@@ -1671,38 +1985,7 @@ export default function WorkforceTab({
 
     return (
       <div>
-        <GlassCard>
-          <Sec icon="&#127873;">{L.toolBalanceTitle}</Sec>
-          <Tip text={L.toolBalanceTip} wrap>
-            <span style={{ ...dimText, fontSize: 14, cursor: "help" }}>{L.toolBalance(isNum(found) ? fmt(found, 2) : "–", isNum(need) ? fmt(need, 2) : "–")} &#9432;</span>
-          </Tip>
-          {state === "surplus" && <div style={{ ...dimText, color: C.green, marginTop: 8 }}>{L.toolSurplus}</div>}
-          {state === "deficit" && <div style={{ ...dimText, color: ORANGE, marginTop: 8 }}>{L.toolDeficit}</div>}
-          <div style={{ maxWidth: 260, marginTop: 12 }}>
-            <Field label={L.setToolboxValue} tip={L.setToolboxValueTip}>
-              <NumInput value={settings.toolboxValue} step={0.5} onChange={v => updateSettings({ toolboxValue: v })} />
-            </Field>
-          </div>
-          {(() => {
-            // Derived value: scrap floor (tradable scraps) vs utility on this roster.
-            const est = model ? safe(() => toolboxValueEstimate(model, summary, scrapPrice)).value : null;
-            if (!est) return null;
-            return (
-              <div style={{ ...dimText, marginTop: 4, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-                <Tip text={L.toolboxEstTip} wrap>
-                  <span style={{ cursor: "help" }}>
-                    {L.toolboxEstLine(est.scrapKnown ? fmt(est.scrapPerBox, 2) : "?", fmt(est.utilityPerBox, 2))} &#9432;
-                  </span>
-                </Tip>
-                {Math.abs(n0(settings.toolboxValue) - est.suggested) > 0.005 && (est.scrapKnown || est.state === "deficit") && (
-                  <Btn color={C.green} onClick={() => updateSettings({ toolboxValue: Math.round(est.suggested * 100) / 100 })}>
-                    {L.toolboxEstApply(fmt(est.suggested, 2))}
-                  </Btn>
-                )}
-              </div>
-            );
-          })()}
-        </GlassCard>
+        {renderToolEconomy()}
 
         <GlassCard>
           <Sec icon="&#128084;">{L.mgrTitle}</Sec>

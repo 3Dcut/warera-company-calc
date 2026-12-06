@@ -9,9 +9,9 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 import {
-  RULES, TRAIT_DEFS, TOOL_FAMILY_GOODS, num, clamp, idString, hasLeft, traitList, hasTrait,
+  RULES, TRAIT_DEFS, num, clamp, idString, hasLeft, traitList, hasTrait,
   rawStatValue, statValue, empHappiness, empQuitChance, quitChanceAt,
-  empToolInfo, toolFitsGood, toolBonusFor, isAway, empWagePerHour,
+  empToolInfo, isAway, empWagePerHour,
   specializationPercent, managerPercent, ownerManagementLevel,
   detectWageBasis, wageOnDay, marginalWagePerPoint,
   contextEffects, coworkerEffects, neutralize, pphAt, happinessAt,
@@ -698,9 +698,9 @@ export function buildMoveSequence(model, assignment) {
     for (const e of model.emps.values()) if (idString(e.raw._id) === idString(id)) return e.raw.name || String(id);
     return String(id);
   };
-  // Warning codes follow the spec contract (specLoss, toolReturned, pairSplit, nemesisJoin,
-  // veteranReset, loneEngine, disabledTarget, creatureOfHabit); params are ready-made arrays
-  // for the matching L.warn* functions.
+  // Warning codes follow the spec contract (specLoss, pairSplit, nemesisJoin, veteranReset,
+  // loneEngine, disabledTarget, creatureOfHabit); params are ready-made arrays for the
+  // matching L.warn* functions. Tools stay equipped on any move since v0.28.5.
   const stepWarnings = (empId, fromId, toId) => {
     const emp = model.emps.get(empId);
     const from = model.firms.get(fromId), to = model.firms.get(toId);
@@ -711,10 +711,6 @@ export function buildMoveSequence(model, assignment) {
         code: "specLoss",
         params: [emp.raw.name, from.itemCode, specializationPercent(emp.raw, from.itemCode), to.itemCode],
       });
-      const tool = empToolInfo(emp.raw);
-      if (tool && !toolFitsGood(tool, to.itemCode)) {
-        warnings.push({ code: "toolReturned", params: [tool.code, tool.rolled ?? 0, to.itemCode] });
-      }
     }
     if (hasTrait(emp.raw, "veteran")) warnings.push({ code: "veteranReset", params: [] });
     for (const tr of traitList(emp.raw)) {
@@ -819,19 +815,8 @@ export function buildMoveSequence(model, assignment) {
       if (cycle && cycle.length) break;
     }
     if (cycle && cycle.length >= 2) {
-      // Anchor so that most intermediate parkers tolerate the anchor firm's good (tool fit).
-      let bestRot = 0, bestScore = -1;
-      for (let r = 0; r < cycle.length; r++) {
-        const anchorFirm = state[cycle[r].empId];
-        let score = 0;
-        for (let k = 1; k < cycle.length; k++) {
-          const e = model.emps.get(cycle[(r + k) % cycle.length].empId);
-          const tool = empToolInfo(e.raw);
-          if (!tool || toolFitsGood(tool, model.firms.get(anchorFirm).itemCode)) score++;
-        }
-        if (score > bestScore) { bestScore = score; bestRot = r; }
-      }
-      const rot = cycle.slice(bestRot).concat(cycle.slice(0, bestRot));
+      // Any rotation works: since v0.28.5 a parked tool keeps working in every good.
+      const rot = cycle;
       const cid = ++cycleCounter;
       // k−1 swaps: e1@c1 ↔ e2@c2, then e2@c1 ↔ e3@c3, …
       for (let k = 1; k < rot.length; k++) {
@@ -1239,14 +1224,9 @@ export function adviseAll(model, assignment, optsIn = {}) {
     if (firm.place.disabled) badges.push("paused");
     if (netNow < 0) badges.push("loss");
     if (trainableToday) badges.push("trainToday");
+    // A broken tool counts as no tool (v0.28.6); since v0.28.5 every tool fits every good.
     const tool = empToolInfo(emp.raw);
-    // A persistently mismatched tool cannot exist in-game (moves auto-return it); the badge
-    // against the CURRENT firm stays only as a defensive catch. A plan move into a firm the
-    // tool does not fit means the game will return it to the inventory → "toolReturns".
-    const curFirm = model.firms.get(emp.firmId);
     if (tool?.broken) badges.push("toolBroken");
-    else if (tool && curFirm && !toolFitsGood(tool, curFirm.itemCode)) badges.push("toolMismatch");
-    else if (tool && firm.id !== emp.firmId && !toolFitsGood(tool, firm.itemCode)) badges.push("toolReturns");
     if (emp.uncertain) badges.push("uncertain");
 
     // First retirement event: stay chance and per-event cost.
@@ -1327,59 +1307,4 @@ export function managerROI({ ppp, g, roster = [], rate, sumP = 0 }) {
   return { perPointGainH, perPointNetH, careH, byPoints, breakEvenRate: perPointGainH, breakEvenSumP, recommendation };
 }
 
-// ── Toolbox value estimate ─────────────────────────────────────────────────
-// A toolbox cannot be traded, so its gold value is derived: the SCRAP floor (destroy the rolled
-// tool → scraps × market price; same for everyone) and the UTILITY value (expected production
-// bonus over the tool's ~500 worked hours on THIS roster; different per account). With a
-// surplus the marginal box is only worth its scraps; with a deficit it fills an empty slot.
-const TOOL_DROP = [
-  { r: "common", p: 0.35, bonus: 4.5 },     // bonus = mean of the rarity's roll range
-  { r: "uncommon", p: 0.37, bonus: 9.5 },
-  { r: "rare", p: 0.20, bonus: 16.5 },
-  { r: "epic", p: 0.065, bonus: 25.5 },
-  { r: "legendary", p: 0.013, bonus: 38 },
-  { r: "mythic", p: 0.002, bonus: 55.5 },
-];
-const TOOL_LIFE_HOURS = 500;
-// Dismantling a tool yields floor(base + bonus × durability/maxDurability) scraps (client
-// module 76609: base/bonus = 2/4, 6/12, 18/36, 54/108, 162/324, 486/972). A box opened and
-// dismantled FRESH therefore yields base+bonus — that is the realizable scrap floor.
-export const TOOL_SCRAP_FRESH = { common: 6, uncommon: 18, rare: 54, epic: 162, legendary: 486, mythic: 1458 };
-
-export function toolboxValueEstimate(model, summary, scrapPrice = 0) {
-  const expScraps = TOOL_DROP.reduce((s, d) => s + d.p * num(TOOL_SCRAP_FRESH[d.r], 0), 0); // ≈ 39.3
-  const scrapPerBox = expScraps * Math.max(0, num(scrapPrice, 0));
-  const expBonus = TOOL_DROP.reduce((s, d) => s + d.p * d.bonus, 0); // ≈ 10.65 %
-  let vSum = 0, users = 0;
-  for (const e of model.emps.values()) {
-    const firm = model.firms.get(e.firmId);
-    if (!firm) continue;
-    if (!Object.values(TOOL_FAMILY_GOODS).some(goods => goods.includes(firm.itemCode))) continue;
-    users++;
-    const baseP = Math.max(RULES.minStat, num(rawStatValue(e.raw, "production"), RULES.minStat));
-    vSum += (baseP / RULES.outputDivisor) * firm.g;
-  }
-  const avgPPHValue = users ? vSum / users : 0;
-  const utilityPerBox = (expBonus / 100) * avgPPHValue * TOOL_LIFE_HOURS;
-  const bal = toolboxBalance(summary, model);
-  const suggested = bal.state === "deficit" ? Math.max(scrapPerBox, utilityPerBox) : scrapPerBox;
-  return {
-    scrapPerBox, utilityPerBox, suggested,
-    expBonusPct: expBonus, expScraps, state: bal.state, toolUsers: users,
-    scrapKnown: expScraps > 0,
-  };
-}
-
-// ── Toolbox balance ────────────────────────────────────────────────────────
-export function toolboxBalance(summary, model) {
-  const foundPerDay = 24 * num(summary?.toolboxesPerHour, 0);
-  let toolUsers = 0;
-  for (const e of model.emps.values()) {
-    const firm = model.firms.get(e.firmId);
-    const family = firm && Object.entries(TOOL_FAMILY_GOODS).some(([, goods]) => goods.includes(firm.itemCode));
-    if (family) toolUsers++;
-  }
-  const needPerDay = toolUsers / (500 / 24);
-  const state = foundPerDay > needPerDay * 1.2 ? "surplus" : foundPerDay < needPerDay * 0.8 ? "deficit" : "balanced";
-  return { foundPerDay, needPerDay, state };
-}
+// The toolbox value, the tool-scrap budget and the craft plan live in tool-economy.js.

@@ -8,7 +8,7 @@ import { getLang } from "./translations.jsx";
 import {
   RULES, num, clamp, idString, hasLeft, traitList, hasTrait,
   rawStatValue, statValue, empHappiness, empQuitChance,
-  empToolInfo, toolFitsGood, toolBonusNow, isAway, empWagePerHour, empHasEstimate,
+  empToolInfo, toolBonusNow, isAway, empWagePerHour, empHasEstimate,
   specializationPercent, specializationAfter, empBonusPercent, calcEmployeePPH,
   empOutputKnown, managerPercent, projectEmployeePPH, neutralize, compareOverTime,
   formatCodeName, TRANSITION_DAYS,
@@ -723,9 +723,8 @@ export default function CompanyDashboard({ theme, setTheme, lang, setLang }) {
 
       // The best option by its steady daily gain; the transition is only simulated for it.
       // The employees stay in the company (no transfer: tenure and coworkers unchanged), so
-      // only specialization, tool fit, geography and tax effects move. For an unfitting tool
-      // the better of keeping it idle (bonus 0) or returning it (handy off / improviser on)
-      // counts; the row hints to re-equip in the game.
+      // only specialization, geography and tax effects move; tools stay equipped and keep
+      // working in every good (v0.28.5).
       const nowMs = Date.now();
       const neutralOf = new Map(emps.map(e => [e, neutralize(e, ctx, [], nowMs)]));
       let best = null;
@@ -749,9 +748,7 @@ export default function CompanyDashboard({ theme, setTheme, lang, setLang }) {
               place, day: d, neutral, steady: !!steady, transferred: false,
               happinessDelta: !steady && d < RULES.movePenaltyDays ? penalty : 0,
             };
-            // Unfitting tools go back to the inventory automatically (game behavior), which
-            // also flips handy off / improviser on.
-            const after = projectEmployeePPH(emp, ctx, { ...common, toolReturned: true }, nowMs);
+            const after = projectEmployeePPH(emp, ctx, common, nowMs);
             return s + (after * prod.goldPerPP - stay * currentGoldPerPP) * 24;
           }, 0);
           const dailyGain = gainOnDay(TRANSITION_DAYS);
@@ -759,12 +756,6 @@ export default function CompanyDashboard({ theme, setTheme, lang, setLang }) {
         }
       }
       if (!best) continue;
-
-      // Will the game auto-return tools on this product change? (Informational hint only.)
-      const toolRemove = best.prod.itemCode !== currentItem && emps.some(emp => {
-        const tool = empToolInfo(emp);
-        return !!tool && !toolFitsGood(tool, best.prod.itemCode);
-      });
 
       let concreteNeeded = 0;
       if (best.opt.move) concreteNeeded += getMoveConcreteCost(comp);
@@ -781,7 +772,6 @@ export default function CompanyDashboard({ theme, setTheme, lang, setLang }) {
         newRegion: best.opt.region,
         newCore: best.opt.isCore,
         moveFree: best.opt.move && hasFreeMove(comp),
-        toolRemove,
         newProfit: currentProfit + dailyGain,
         dailyGain,
         totalCost: concreteCost + transitionLoss,
@@ -1159,7 +1149,7 @@ export default function CompanyDashboard({ theme, setTheme, lang, setLang }) {
                                       const quitChance = empQuitChance(emp);
                                       const traits = traitList(emp);
                                       const tool = empToolInfo(emp);
-                                      const toolPct = toolBonusNow(tool, comp.itemCode);
+                                      const toolPct = toolBonusNow(tool);
                                       const potential = typeof emp.potential === "number" ? emp.potential : null;
                                       const potentialMax = typeof emp.potentialMax === "number" ? emp.potentialMax : null;
                                       const happinessColor = happiness >= RULES.happinessGood ? C.green : happiness >= RULES.quitThreshold ? C.textDim : C.red;
@@ -1290,7 +1280,7 @@ export default function CompanyDashboard({ theme, setTheme, lang, setLang }) {
               onReload={reloadEmployees}
               reloading={reloading}
               getEmployeeStateText={getEmployeeStateText}
-              scrapPrice={getItemPrice("scraps")}
+              steelPrice={getItemPrice("steel")}
             />
           )}
 
@@ -1446,7 +1436,6 @@ export default function CompanyDashboard({ theme, setTheme, lang, setLang }) {
                           <td style={TD(false)}>
                             <div style={{ color: C.green, fontWeight: 700 }}>{s.newItem}</div>
                             <div style={{ fontSize: 10, color: C.green }}>{s.newRegion?.name} ({s.newCore ? L.coreYes : L.coreNo})</div>
-                            {s.toolRemove && <div style={{ fontSize: 10, color: "#ff9900" }}>{L.globalOptRemoveTool}</div>}
                           </td>
                           <td style={{ ...TD(false), color: C.textDim }}>{fmt(s.currentProfit, 2)} G</td>
                           <td style={{ ...TD(false), color: C.green }}>{fmt(s.newProfit, 2)} G</td>
